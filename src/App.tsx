@@ -8,6 +8,7 @@ import {
   Bookmark,
   Clock,
   Droplets,
+  ExternalLink,
   Gauge,
   Globe,
   History,
@@ -268,9 +269,11 @@ function SiteMark({ url, size = "md" }: { url: string; size?: "md" | "sm" }) {
 function PageView({
   page,
   onNavigate,
+  onOpenCompat,
 }: {
   page: PageData;
   onNavigate: (url: string) => void;
+  onOpenCompat: (url: string) => void;
 }) {
   const hasReadableText = page.cmds.some(
     (c) => c.type === "text" && c.text.trim().length > 0,
@@ -292,8 +295,16 @@ function PageView({
           <p className="mt-3 truncate rounded-lg bg-zinc-100 px-3 py-2 font-mono text-xs text-zinc-500">
             {page.finalUrl}
           </p>
+          <button
+            onClick={() => onOpenCompat(page.finalUrl)}
+            className="mt-4 inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-2 text-sm font-medium text-white transition hover:brightness-110"
+          >
+            <ExternalLink className="h-4 w-4" />
+            Open with JavaScript (compatibility view)
+          </button>
           <p className="mt-3 text-xs text-zinc-500">
-            Try another result, or a plain-HTML version of the site.
+            Runs the page in the system web engine in a separate window. It uses
+            more memory than Liquid&apos;s own engine, but JS-heavy sites work there.
           </p>
         </div>
       </div>
@@ -1387,6 +1398,20 @@ export default function App() {
         </button>
 
         <button
+          onClick={() =>
+            entry.kind === "page" &&
+            void invoke("open_compat_window", {
+              url: activeTab.pageUrl || entry.url,
+            }).catch(() => undefined)
+          }
+          disabled={entry.kind !== "page"}
+          title="Open with JavaScript (compatibility view)"
+          className="rounded-full p-2 transition hover:bg-white/10 disabled:opacity-30"
+        >
+          <ExternalLink className="h-4.5 w-4.5 text-zinc-300" />
+        </button>
+
+        <button
           onClick={() => {
             setCrawlReport("");
             setSettingsOpen(true);
@@ -1480,6 +1505,9 @@ export default function App() {
               <PageView
                 page={activeTab.page}
                 onNavigate={(u) => goUrl(activeTab.id, u)}
+                onOpenCompat={(u) =>
+                  void invoke("open_compat_window", { url: u }).catch(() => undefined)
+                }
               />
             ) : (
               <div className="flex h-full items-center justify-center bg-zinc-950">

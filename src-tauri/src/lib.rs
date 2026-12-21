@@ -325,6 +325,34 @@ async fn clear_index(app: tauri::AppHandle) -> Result<IndexStats, String> {
     .map_err(|e| format!("clear task failed: {}", e))?
 }
 
+/// Compatibility view: open a JS-heavy page in a separate window backed by
+/// the system WebView (which runs JavaScript), while the main window keeps
+/// Liquid's own lightweight engine for normal pages.
+#[tauri::command]
+async fn open_compat_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let url = normalize_url(&url);
+    if !url.starts_with("http") {
+        return Err(format!("Not a web address: {}", url));
+    }
+    let mut n = 1usize;
+    while app.get_webview_window(&format!("compat-{}", n)).is_some() {
+        n += 1;
+    }
+    let parsed = url
+        .parse()
+        .map_err(|e| format!("Invalid address: {}", e))?;
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        format!("compat-{}", n),
+        tauri::WebviewUrl::External(parsed),
+    )
+    .title(format!("Liquid Compatibility View — {}", url))
+    .inner_size(1200.0, 800.0)
+    .build()
+    .map_err(|e| format!("Could not open window: {}", e))?;
+    Ok(())
+}
+
 /// Image results for the Images tab (Openverse + Wikimedia Commons).
 #[tauri::command]
 async fn search_images(query: String) -> Result<search::ImageResponse, String> {
@@ -349,6 +377,7 @@ pub fn run() {
             navigate,
             search,
             search_images,
+            open_compat_window,
             crawl_site,
             index_stats,
             clear_index,
