@@ -390,14 +390,51 @@ fn parse_font_size(raw: &str, parent_px: f32, root_px: f32) -> Option<f32> {
 #[derive(Clone)]
 struct CssRule {
     tag: Option<String>,
-    class: Option<String>,
+    classes: Vec<String>,
     id: Option<String>,
     spec: u32,
     order: usize,
     decls: Vec<(String, String)>,
 }
 
-fn parse_css(text: &str) -> Vec<CssRule> {
+/// Resolve `var(--name, fallback)` references, including nested ones.
+fn substitute_vars(value: &str, vars: &HashMap<String, String>) -> String {
+    let mut cur = value.to_string();
+    for _ in 0..6 {
+        let Some(start) = cur.find("var(") else { break };
+        let bytes = cur.as_bytes();
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, b) in bytes.iter().enumerate().skip(start + 4) {
+            match *b as char {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let inner = &cur[start + 4..end];
+        let (name, fallback) = match inner.split_once(',') {
+            Some((n, f)) => (n.trim(), Some(f.trim())),
+            None => (inner.trim(), None),
+        };
+        let replacement = vars
+            .get(name)
+            .cloned()
+            .or_else(|| fallback.map(|f| f.to_string()))
+            .unwrap_or_default();
+        cur = format!("{}{}{}", &cur[..start], replacement, &cur[end + 1..]);
+    }
+    cur
+}
+
+fn parse_css(text: &str) -> (Vec<CssRule>, HashMap<String, String>) {
     let mut no_comment = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -441,14 +478,14 @@ fn parse_css(text: &str) -> Vec<CssRule> {
                 .unwrap_or(sel);
             let compound = compound.split(':').next().unwrap_or(compound);
             let compound = compound.split('[').next().unwrap_or(compound);
-            let (tag, class, id) = parse_compound(compound);
+            let (tag, classes, id) = parse_compound(compound);
             let spec = (if id.is_some() { 100 } else { 0 })
-                + (if class.is_some() { 10 } else { 0 })
+                + 10 * classes.len() as u32
                 + (if tag.is_some() { 1 } else { 0 });
             // require at least a tag/class/id filter, "*" alone matches none specifically
             rules.push(CssRule {
                 tag,
-                class,
+                classes,
                 id,
                 spec,
                 order,
@@ -457,16 +494,37 @@ fn parse_css(text: &str) -> Vec<CssRule> {
             order += 1;
         }
     }
-    rules
+    // Custom properties (CSS variables) are collected globally, then every
+    // `var(--x)` reference is resolved. This is what modern sites style with.
+    let mut vars: HashMap<String, String> = HashMap::new();
+    for r in &rules {
+        for (k, v) in &r.decls {
+            if k.starts_with("--") {
+                vars.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for r in &mut rules {
+        for (_, v) in &mut r.decls {
+            if v.contains("var(") {
+                *v = substitute_vars(v, &vars);
+            }
+        }
+    }
+    (rules, vars)
 }
 
-fn parse_compound(s: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn parse_compound(s: &str) -> (Option<String>, Vec<String>, Option<String>) {
     let mut tag = None;
-    let mut class = None;
+    let mut classes: Vec<String> = Vec::new();
     let mut id = None;
     let mut name = String::new();
     let mut mode = 0u8; // 0 tag, 1 class, 2 id
-    let mut flush = |mode: &mut u8, name: &mut String, tag: &mut Option<String>, class: &mut Option<String>, id: &mut Option<String>| {
+    let mut flush = |mode: &mut u8,
+                     name: &mut String,
+                     tag: &mut Option<String>,
+                     classes: &mut Vec<String>,
+                     id: &mut Option<String>| {
         if name.is_empty() {
             return;
         }
@@ -476,11 +534,7 @@ fn parse_compound(s: &str) -> (Option<String>, Option<String>, Option<String>) {
                     *tag = Some(name.to_ascii_lowercase());
                 }
             }
-            1 => {
-                if class.is_none() {
-                    *class = Some(name.clone());
-                }
-            }
+            1 => classes.push(name.clone()),
             _ => {
                 if id.is_none() {
                     *id = Some(name.clone());
@@ -492,18 +546,18 @@ fn parse_compound(s: &str) -> (Option<String>, Option<String>, Option<String>) {
     for c in s.chars() {
         match c {
             '.' => {
-                flush(&mut mode, &mut name, &mut tag, &mut class, &mut id);
+                flush(&mut mode, &mut name, &mut tag, &mut classes, &mut id);
                 mode = 1;
             }
             '#' => {
-                flush(&mut mode, &mut name, &mut tag, &mut class, &mut id);
+                flush(&mut mode, &mut name, &mut tag, &mut classes, &mut id);
                 mode = 2;
             }
             _ => name.push(c),
         }
     }
-    flush(&mut mode, &mut name, &mut tag, &mut class, &mut id);
-    (tag, class, id)
+    flush(&mut mode, &mut name, &mut tag, &mut classes, &mut id);
+    (tag, classes, id)
 }
 
 fn parse_decls(text: &str) -> Vec<(String, String)> {
@@ -529,6 +583,7 @@ struct Style {
     mono: bool,
     underline: bool,
     align: u8, // 0 left 1 center 2 right
+    tt: u8,    // text-transform: 0 none 1 upper 2 lower 3 capitalize
     display_none: bool,
     force_block: Option<bool>,
     mt: f32,
@@ -557,6 +612,7 @@ impl Style {
             mono: false,
             underline: false,
             align: 0,
+            tt: 0,
             display_none: false,
             force_block: None,
             mt: 0.0,
@@ -650,6 +706,14 @@ fn apply_decls(st: &mut Style, decls: &[(String, String)]) {
                     _ => 0,
                 };
             }
+            "text-transform" => {
+                st.tt = match v.as_str() {
+                    "uppercase" => 1,
+                    "lowercase" => 2,
+                    "capitalize" => 3,
+                    _ => 0,
+                };
+            }
             "text-decoration" | "text-decoration-line" => {
                 st.underline = v.contains("underline");
             }
@@ -722,6 +786,7 @@ fn compute_style(
     rules: &[CssRule],
     elem_classes: &[String],
     elem_id: Option<&str>,
+    vars: &HashMap<String, String>,
 ) -> Style {
     let mut st = parent.clone();
     st.bg = None;
@@ -755,6 +820,7 @@ fn compute_style(
         "big" => st.font_px = parent.font_px * 1.2,
         "sub" | "sup" => st.font_px = parent.font_px * 0.7,
         "dt" => st.bold = true,
+        "center" => st.align = 1,
         _ => {}
     }
 
@@ -763,7 +829,7 @@ fn compute_style(
         .iter()
         .filter(|r| {
             r.tag.as_deref().is_none_or(|t| t == tag)
-                && r.class.as_deref().is_none_or(|c| elem_classes.iter().any(|e| e == c))
+                && r.classes.iter().all(|c| elem_classes.iter().any(|e| e == c))
                 && r.id.as_deref().is_none_or(|i| Some(i) == elem_id)
         })
         .collect();
@@ -772,7 +838,10 @@ fn compute_style(
         apply_decls(&mut st, &r.decls);
     }
     if let Some(inline) = attrs.get("style") {
-        let decls = parse_decls(inline);
+        let decls: Vec<(String, String)> = parse_decls(inline)
+            .into_iter()
+            .map(|(k, v)| (k, substitute_vars(&v, vars)))
+            .collect();
         apply_decls(&mut st, &decls);
     }
     if attrs.contains_key("hidden") {
@@ -861,7 +930,7 @@ fn collect_style_texts(node: &Handle, out: &mut String) {
 fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "address" | "article" | "aside" | "blockquote" | "body" | "details" | "div" | "dl" | "dt" | "dd"
+        "address" | "article" | "aside" | "blockquote" | "body" | "center" | "details" | "div" | "dl" | "dt" | "dd"
             | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5"
             | "h6" | "header" | "hr" | "html" | "li" | "main" | "menu" | "nav" | "ol" | "p" | "pre"
             | "search" | "section" | "summary" | "table" | "tbody" | "thead" | "tfoot" | "tr" | "ul"
@@ -920,6 +989,7 @@ struct Item {
 
 struct Ctx {
     rules: Vec<CssRule>,
+    vars: HashMap<String, String>,
     base_url: String,
     scale: f32,
 }
@@ -957,7 +1027,7 @@ fn style_for(node: &Handle, parent: &Style, ctx: &Ctx) -> (String, HashMap<Strin
     let tag = tag_of(node).unwrap_or_default();
     let attrs = attrs_of(node);
     let (classes, id) = class_id(&attrs);
-    let st = compute_style(&tag, &attrs, parent, &ctx.rules, &classes, id.as_deref());
+    let st = compute_style(&tag, &attrs, parent, &ctx.rules, &classes, id.as_deref(), &ctx.vars);
     (tag, attrs, st)
 }
 
@@ -1104,10 +1174,26 @@ fn emit_line(
                 if let Some(bg) = item.st.bg {
                     page.cmds.push(Cmd::Rect { x: cx, y: ty, w: *w, h: text_h, c: bg });
                 }
+                let word = match item.st.tt {
+                    1 => word.to_uppercase(),
+                    2 => word.to_lowercase(),
+                    3 => word
+                        .split(' ')
+                        .map(|part| {
+                            let mut cs = part.chars();
+                            match cs.next() {
+                                Some(f) => f.to_uppercase().collect::<String>() + cs.as_str(),
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => word.clone(),
+                };
                 page.cmds.push(Cmd::Text {
                     x: cx,
                     y: ty,
-                    s: word.clone(),
+                    s: word,
                     px: item.st.font_px,
                     kind: item.st.kind(),
                     c: item.st.color,
@@ -1434,9 +1520,10 @@ pub fn layout_page(
     collect_style_texts(doc, &mut css_text);
     css_text.push('\n');
     css_text.push_str(extra_css);
-    let rules = parse_css(&css_text);
+    let (rules, vars) = parse_css(&css_text);
     let ctx = Ctx {
         rules,
+        vars,
         base_url: base_url.to_string(),
         scale,
     };
@@ -1459,7 +1546,7 @@ pub fn layout_page(
         let attrs = attrs_of(&start);
         let (classes, id) = class_id(&attrs);
         let tag = tag_of(&start).unwrap_or_default();
-        compute_style(&tag, &attrs, &root, &ctx.rules, &classes, id.as_deref()).bg
+        compute_style(&tag, &attrs, &root, &ctx.rules, &classes, id.as_deref(), &ctx.vars).bg
     };
     let h = layout_block(&start, &root, 0.0, 0.0, width, &ctx, &mut page, fonts, 0);
     page.height = h.max(1.0);

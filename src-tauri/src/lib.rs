@@ -84,10 +84,13 @@ fn collect_stylesheets(node: &markup5ever_rcdom::Handle, base: &str, out: &mut V
     if engine::tag_of(node).as_deref() == Some("link") {
         let attrs = engine::attrs_of(node);
         let rel = attrs.get("rel").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-        if rel.split_whitespace().any(|r| r == "stylesheet") {
+        let media = attrs.get("media").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        if rel.split_whitespace().any(|r| r == "stylesheet") && !media.contains("print") {
             if let Some(href) = attrs.get("href") {
                 if let Some(u) = engine::resolve_url(base, href) {
-                    out.push(u);
+                    if !out.contains(&u) {
+                        out.push(u);
+                    }
                 }
             }
         }
@@ -96,6 +99,17 @@ fn collect_stylesheets(node: &markup5ever_rcdom::Handle, base: &str, out: &mut V
         collect_stylesheets(&child, base, out);
     }
 }
+
+/// Liquid's own skin, injected when a Google page is rendered.
+const GOOGLE_SKIN: &str = r#"
+body { margin: 24px auto; max-width: 760px; font-family: sans-serif; }
+#searchform, #gb, #top_nav, #fbar, .sfbg, .appbar, .MUFPAc, .hdtb-mitem { display: none; }
+a { color: #0ea5e9; text-decoration: none; }
+a:hover { text-decoration: underline; }
+.g, .MjjYud { margin: 14px 0; padding-bottom: 10px; }
+h3 { font-size: 20px; margin: 4px 0; }
+cite, .tjvcx { color: #10b981; }
+"#;
 
 fn navigate_sync(url: String, width: f64, zoom: f64) -> Result<PageData, String> {
     let url = normalize_url(&url);
@@ -117,7 +131,7 @@ fn navigate_sync(url: String, width: f64, zoom: f64) -> Result<PageData, String>
     let mut sheet_urls = Vec::new();
     collect_stylesheets(&doc, &final_url, &mut sheet_urls);
     let mut extra_css = String::new();
-    for sheet in sheet_urls.into_iter().take(4) {
+    for sheet in sheet_urls.into_iter().take(8) {
         if extra_css.len() > 1024 * 1024 {
             break;
         }
@@ -125,6 +139,9 @@ fn navigate_sync(url: String, width: f64, zoom: f64) -> Result<PageData, String>
             extra_css.push_str(&css_text);
             extra_css.push('\n');
         }
+    }
+    if final_url.contains("google.") {
+        extra_css.push_str(GOOGLE_SKIN);
     }
 
     let mut guard = fonts().lock().map_err(|_| "font lock poisoned".to_string())?;
