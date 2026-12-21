@@ -31,6 +31,7 @@ import {
 
 type DrawCmd =
   | { type: "rect"; x: number; y: number; w: number; h: number; color: string }
+  | { type: "img"; x: number; y: number; w: number; h: number; src: string }
   | {
       type: "text";
       x: number;
@@ -63,6 +64,20 @@ interface SearchResponse {
   tookMs: number;
   results: SearchResult[];
   sourcesOk: string[];
+  indexDocs: number;
+}
+
+interface IndexStats {
+  docs: number;
+  terms: number;
+}
+
+interface CrawlReport {
+  startUrl: string;
+  pagesCrawled: number;
+  pagesIndexed: number;
+  failed: number;
+  tookMs: number;
 }
 
 interface ImageResult {
@@ -305,6 +320,28 @@ function PageView({
             />
           );
         }
+        if (c.type === "img") {
+          return (
+            <img
+              key={i}
+              src={c.src}
+              alt=""
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                e.currentTarget.style.display = "none";
+              }}
+              style={{
+                position: "absolute",
+                left: c.x,
+                top: c.y,
+                width: c.w,
+                height: c.h,
+                objectFit: "cover",
+              }}
+            />
+          );
+        }
         return (
           <div
             key={i}
@@ -492,9 +529,13 @@ function SearchResultsView({
             {resp.results.length} results in {(resp.tookMs / 1000).toFixed(2)}s
             {resp.sourcesOk.length > 0 && <> · via {resp.sourcesOk.join(" + ")}</>}
           </span>
-          {!resp.sourcesOk.includes("Google") && (
-            <span className="rounded-full bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300/90 ring-1 ring-amber-400/20">
-              Google needs an API key (gear icon)
+          {resp.indexDocs === 0 ? (
+            <span className="rounded-full bg-white/[0.06] px-2.5 py-1 text-[11px] text-zinc-400 ring-1 ring-white/10">
+              Own index empty · add sites with the gear icon
+            </span>
+          ) : (
+            <span className="rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300 ring-1 ring-emerald-400/20">
+              Own index: {resp.indexDocs} pages
             </span>
           )}
         </div>
@@ -654,11 +695,13 @@ export default function App() {
   const [ram, setRam] = useState<number | null>(null);
   const [isMax, setIsMax] = useState(false);
 
-  const [googleKey, setGoogleKey] = useState<string>(() => loadLS("liquid-google-key", ""));
-  const [googleCx, setGoogleCx] = useState<string>(() => loadLS("liquid-google-cx", ""));
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [keyDraft, setKeyDraft] = useState("");
-  const [cxDraft, setCxDraft] = useState("");
+  const [indexStats, setIndexStats] = useState<IndexStats | null>(null);
+  const [crawlUrl, setCrawlUrl] = useState("");
+  const [crawlPages, setCrawlPages] = useState(50);
+  const [crawlDepth, setCrawlDepth] = useState(1);
+  const [crawling, setCrawling] = useState(false);
+  const [crawlReport, setCrawlReport] = useState("");
 
   const [imageCache, setImageCache] = useState<
     Record<string, { data: ImageResponse | null; loading: boolean }>
@@ -729,12 +772,7 @@ export default function App() {
           title: h.title,
           url: h.url,
         }));
-        const resp = await invoke<SearchResponse>("search", {
-          query,
-          local,
-          googleKey: googleKey || null,
-          googleCx: googleCx || null,
-        });
+        const resp = await invoke<SearchResponse>("search", { query, local });
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tabId ? { ...t, results: resp, loading: false, error: null } : t,
@@ -744,7 +782,7 @@ export default function App() {
         patchTab(tabId, { loading: false, error: String(e) });
       }
     },
-    [patchTab, googleKey, googleCx],
+    [patchTab],
   );
 
   const loadImages = useCallback(
@@ -1350,11 +1388,13 @@ export default function App() {
 
         <button
           onClick={() => {
-            setKeyDraft(googleKey);
-            setCxDraft(googleCx);
+            setCrawlReport("");
             setSettingsOpen(true);
+            invoke<IndexStats>("index_stats")
+              .then(setIndexStats)
+              .catch(() => setIndexStats(null));
           }}
-          title="Search settings (Google API key)"
+          title="Your search index"
           className="rounded-full p-2 transition hover:bg-white/10"
         >
           <Settings className="h-4.5 w-4.5 text-zinc-300" />
@@ -1592,14 +1632,14 @@ export default function App() {
         </span>
       </footer>
 
-      {/* settings */}
+      {/* search index */}
       {settingsOpen && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-6 backdrop-blur-sm"
           onMouseDown={() => setSettingsOpen(false)}
         >
           <div
-            className="animate-fade w-full max-w-md rounded-3xl border border-white/10 bg-zinc-900 p-6 shadow-2xl"
+            className="animate-fade w-full max-w-lg rounded-3xl border border-white/10 bg-zinc-900 p-6 shadow-2xl"
             onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-2.5">
@@ -1607,9 +1647,9 @@ export default function App() {
                 <Search className="h-4.5 w-4.5 text-white" />
               </div>
               <div>
-                <h2 className="text-sm font-semibold">Google search</h2>
+                <h2 className="text-sm font-semibold">Your search index</h2>
                 <p className="text-xs text-zinc-500">
-                  Optional: use Google&apos;s official results in Liquid Search
+                  Liquid crawls sites you choose and searches them locally
                 </p>
               </div>
               <button
@@ -1621,56 +1661,126 @@ export default function App() {
             </div>
 
             <p className="mt-4 text-xs leading-relaxed text-zinc-400">
-              Google blocks automated scraping, so the reliable route is the
-              official Custom Search API. Create a key in the Google Cloud console
-              (enable <span className="text-zinc-200">Custom Search API</span>) and a
-              search-engine ID at{" "}
-              <span className="text-zinc-200">programmablesearchengine.google.com</span>.
-              Without these, Liquid Search uses DuckDuckGo.
+              This is Liquid&apos;s own index: pages are crawled on this machine,
+              ranked with BM25, and searched before any online source. Coverage is
+              exactly what you crawl, so add sites you care about (your docs, your
+              blog, a favorite wiki).
             </p>
 
+            <div className="mt-4 flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+              {indexStats ? (
+                <span className="text-zinc-300">
+                  {indexStats.docs} pages · {indexStats.terms} terms indexed
+                </span>
+              ) : (
+                <span className="text-zinc-500">index not loaded</span>
+              )}
+              {indexStats && indexStats.docs > 0 && (
+                <button
+                  onClick={async () => {
+                    try {
+                      const s = await invoke<IndexStats>("clear_index");
+                      setIndexStats(s);
+                      setCrawlReport("Index cleared.");
+                    } catch (e) {
+                      setCrawlReport(`Clear failed: ${String(e)}`);
+                    }
+                  }}
+                  className="ml-auto rounded-full px-2 py-0.5 text-rose-300 transition hover:bg-rose-500/10"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
             <label className="mt-4 block text-xs font-medium text-zinc-400">
-              API key
+              Site to crawl
               <input
-                value={keyDraft}
-                onChange={(e) => setKeyDraft(e.target.value)}
-                placeholder="AIza…"
+                value={crawlUrl}
+                onChange={(e) => setCrawlUrl(e.target.value)}
+                placeholder="https://doc.rust-lang.org/book/"
                 spellCheck={false}
-                className="mt-1.5 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 font-mono text-xs text-zinc-200 outline-none transition focus:border-cyan-400/60 focus:ring-4 focus:ring-cyan-400/10"
-              />
-            </label>
-            <label className="mt-3 block text-xs font-medium text-zinc-400">
-              Search engine ID (CX)
-              <input
-                value={cxDraft}
-                onChange={(e) => setCxDraft(e.target.value)}
-                placeholder="e.g. 0123456789abcdef0"
-                spellCheck={false}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
+                }}
                 className="mt-1.5 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 font-mono text-xs text-zinc-200 outline-none transition focus:border-cyan-400/60 focus:ring-4 focus:ring-cyan-400/10"
               />
             </label>
 
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-3 flex flex-wrap items-end gap-4 text-xs text-zinc-400">
+              <label className="flex items-center gap-2">
+                Pages
+                <select
+                  value={crawlPages}
+                  onChange={(e) => setCrawlPages(Number(e.target.value))}
+                  className="rounded-lg border border-white/10 bg-zinc-800 px-2 py-1 text-zinc-200 outline-none"
+                >
+                  {[25, 50, 100, 200].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-2">
+                Depth
+                <select
+                  value={crawlDepth}
+                  onChange={(e) => setCrawlDepth(Number(e.target.value))}
+                  className="rounded-lg border border-white/10 bg-zinc-800 px-2 py-1 text-zinc-200 outline-none"
+                >
+                  {[1, 2, 3].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="text-[11px] text-zinc-600">
+                same site only · respects robots.txt
+              </span>
+            </div>
+
+            <div className="mt-4 flex items-center gap-3">
               <button
-                onClick={() => setSettingsOpen(false)}
-                className="rounded-full border border-white/15 px-4 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  const k = keyDraft.trim();
-                  const c = cxDraft.trim();
-                  setGoogleKey(k);
-                  setGoogleCx(c);
-                  saveLS("liquid-google-key", k);
-                  saveLS("liquid-google-cx", c);
-                  setSettingsOpen(false);
+                disabled={crawling || !crawlUrl.trim()}
+                onClick={async () => {
+                  if (crawling || !crawlUrl.trim()) return;
+                  setCrawling(true);
+                  setCrawlReport("");
+                  try {
+                    const r = await invoke<CrawlReport>("crawl_site", {
+                      url: crawlUrl.trim(),
+                      maxPages: crawlPages,
+                      maxDepth: crawlDepth,
+                    });
+                    setCrawlReport(
+                      `Crawled ${r.pagesCrawled} pages · indexed ${r.pagesIndexed}` +
+                        (r.failed ? ` · ${r.failed} failed` : "") +
+                        ` · ${(r.tookMs / 1000).toFixed(1)}s`,
+                    );
+                    const s = await invoke<IndexStats>("index_stats");
+                    setIndexStats(s);
+                  } catch (e) {
+                    setCrawlReport(`Crawl failed: ${String(e)}`);
+                  } finally {
+                    setCrawling(false);
+                  }
                 }}
-                className="rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-1.5 text-xs font-medium text-white transition hover:brightness-110"
+                className="flex items-center gap-2 rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-2 text-xs font-medium text-white transition hover:brightness-110 disabled:opacity-40"
               >
-                Save
+                {crawling ? (
+                  <>
+                    <RotateCw className="h-3.5 w-3.5 animate-spin" /> Crawling…
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3.5 w-3.5" /> Crawl &amp; index
+                  </>
+                )}
               </button>
+              {crawlReport && <span className="min-w-0 flex-1 truncate text-xs text-zinc-400">{crawlReport}</span>}
             </div>
           </div>
         </div>

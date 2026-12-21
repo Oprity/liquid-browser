@@ -666,9 +666,11 @@ fn apply_decls(st: &mut Style, decls: &[(String, String)]) {
                     st.lh_set = true;
                 }
             }
-            "width" => {
-                if !v.ends_with('%') && v != "auto" {
-                    st.width = parse_len(&v, st.font_px, st.root_px).filter(|w| *w > 0.0);
+            "width" | "max-width" => {
+                if !v.ends_with('%') && v != "auto" && v != "none" {
+                    if let Some(w) = parse_len(&v, st.font_px, st.root_px).filter(|w| *w > 0.0) {
+                        st.width = Some(st.width.map_or(w, |old: f32| old.min(w)));
+                    }
                 }
             }
             "margin" | "padding" => {
@@ -833,7 +835,7 @@ pub fn text_of(node: &Handle) -> String {
     out
 }
 
-fn find_first(node: &Handle, tag: &str) -> Option<Handle> {
+pub fn find_first(node: &Handle, tag: &str) -> Option<Handle> {
     if tag_of(node).as_deref() == Some(tag) {
         return Some(node.clone());
     }
@@ -881,6 +883,7 @@ fn skip_tag(tag: &str) -> bool {
 #[derive(Clone)]
 pub enum Cmd {
     Rect { x: f32, y: f32, w: f32, h: f32, c: Rgb },
+    Img { x: f32, y: f32, w: f32, h: f32, src: String },
     Text { x: f32, y: f32, s: String, px: f32, kind: u8, c: Rgb, underline: bool, href: Option<String> },
 }
 
@@ -905,7 +908,7 @@ enum ItemKind {
     Word(String),
     Space,
     Br,
-    Img { w: f32, h: f32, alt: String },
+    Img { w: f32, h: f32, alt: String, src: Option<String> },
     Box { label: String },
 }
 
@@ -982,7 +985,10 @@ fn collect_inline(node: &Handle, parent_st: &Style, ctx: &Ctx, items: &mut Vec<I
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .unwrap_or((w * 0.7).min(220.0 * ctx.scale));
                     let alt = attrs.get("alt").cloned().unwrap_or_default();
-                    items.push(Item { kind: ItemKind::Img { w, h, alt }, st });
+                    let src = attrs
+                        .get("src")
+                        .and_then(|s| resolve_url(&ctx.base_url, s));
+                    items.push(Item { kind: ItemKind::Img { w, h, alt, src }, st });
                 }
                 "input" => {
                     let ty = attrs.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
@@ -1113,22 +1119,46 @@ fn emit_line(
                 }
                 cx += w;
             }
-            ItemKind::Img { w: iw, h, alt } => {
+            ItemKind::Img { w: iw, h, alt, src } => {
                 let ty = y + (line_h - *h) / 2.0;
-                page.cmds.push(Cmd::Rect { x: cx, y: ty, w: *iw, h: *h, c: Rgb(232, 232, 232) });
-                page.cmds.push(Cmd::Rect { x: cx, y: ty, w: *iw, h: 1.0, c: Rgb(150, 150, 150) });
-                page.cmds.push(Cmd::Rect { x: cx, y: ty + *h - 1.0, w: *iw, h: 1.0, c: Rgb(150, 150, 150) });
-                if !alt.trim().is_empty() {
-                    page.cmds.push(Cmd::Text {
-                        x: cx + 4.0,
-                        y: ty + 2.0,
-                        s: alt.chars().take(24).collect(),
-                        px: item.st.root_px * 0.8,
-                        kind: 0,
-                        c: Rgb(90, 90, 90),
-                        underline: false,
-                        href: None,
+                if let Some(src) = src {
+                    // The UI shell is a real webview, so it can show the image
+                    // even though our engine never decodes pixels itself.
+                    page.cmds.push(Cmd::Img {
+                        x: cx,
+                        y: ty,
+                        w: *iw,
+                        h: *h,
+                        src: src.clone(),
                     });
+                    if !alt.trim().is_empty() {
+                        page.cmds.push(Cmd::Text {
+                            x: cx + 4.0,
+                            y: ty + 2.0,
+                            s: alt.chars().take(24).collect(),
+                            px: item.st.root_px * 0.8,
+                            kind: 0,
+                            c: Rgb(90, 90, 90),
+                            underline: false,
+                            href: None,
+                        });
+                    }
+                } else {
+                    page.cmds.push(Cmd::Rect { x: cx, y: ty, w: *iw, h: *h, c: Rgb(232, 232, 232) });
+                    page.cmds.push(Cmd::Rect { x: cx, y: ty, w: *iw, h: 1.0, c: Rgb(150, 150, 150) });
+                    page.cmds.push(Cmd::Rect { x: cx, y: ty + *h - 1.0, w: *iw, h: 1.0, c: Rgb(150, 150, 150) });
+                    if !alt.trim().is_empty() {
+                        page.cmds.push(Cmd::Text {
+                            x: cx + 4.0,
+                            y: ty + 2.0,
+                            s: alt.chars().take(24).collect(),
+                            px: item.st.root_px * 0.8,
+                            kind: 0,
+                            c: Rgb(90, 90, 90),
+                            underline: false,
+                            href: None,
+                        });
+                    }
                 }
                 cx += w;
             }
@@ -1274,7 +1304,10 @@ fn layout_block(
         return 0.0;
     }
     let content_x = x + st.ml + st.pl;
-    let content_w = (avail_w - st.ml - st.mr - st.pl - st.pr).max(10.0);
+    let mut content_w = (avail_w - st.ml - st.mr - st.pl - st.pr).max(10.0);
+    if let Some(w) = st.width {
+        content_w = content_w.min(w);
+    }
     let mut cur_y = y + st.mt + st.pt;
     let bg_index = page.cmds.len();
 
@@ -1389,9 +1422,18 @@ fn layout_block(
     st.mt + st.pt + content_h + st.pb + st.mb
 }
 
-pub fn layout_page(doc: &Handle, width: f32, scale: f32, base_url: &str, fonts: &mut Fonts) -> Page {
+pub fn layout_page(
+    doc: &Handle,
+    width: f32,
+    scale: f32,
+    base_url: &str,
+    fonts: &mut Fonts,
+    extra_css: &str,
+) -> Page {
     let mut css_text = String::new();
     collect_style_texts(doc, &mut css_text);
+    css_text.push('\n');
+    css_text.push_str(extra_css);
     let rules = parse_css(&css_text);
     let ctx = Ctx {
         rules,
@@ -1411,11 +1453,19 @@ pub fn layout_page(doc: &Handle, width: f32, scale: f32, base_url: &str, fonts: 
     let start = find_first(doc, "body")
         .or_else(|| find_first(doc, "html"))
         .unwrap_or_else(|| doc.clone());
+    // The page canvas takes the body's background colour when it has one,
+    // so dark sites don't render as black text on white.
+    let body_bg = {
+        let attrs = attrs_of(&start);
+        let (classes, id) = class_id(&attrs);
+        let tag = tag_of(&start).unwrap_or_default();
+        compute_style(&tag, &attrs, &root, &ctx.rules, &classes, id.as_deref()).bg
+    };
     let h = layout_block(&start, &root, 0.0, 0.0, width, &ctx, &mut page, fonts, 0);
     page.height = h.max(1.0);
     page.cmds.insert(
         0,
-        Cmd::Rect { x: 0.0, y: 0.0, w: width, h: page.height, c: WHITE },
+        Cmd::Rect { x: 0.0, y: 0.0, w: width, h: page.height, c: body_bg.unwrap_or(WHITE) },
     );
     page
 }
@@ -1437,7 +1487,7 @@ pub fn normalize_url(input: &str) -> String {
     format!("https://{}", t)
 }
 
-fn origin_of(url: &str) -> String {
+pub fn origin_of(url: &str) -> String {
     if let Some(pos) = url.find("://") {
         let after = &url[pos + 3..];
         let end = after.find('/').map(|i| pos + 3 + i).unwrap_or(url.len());
@@ -1446,7 +1496,7 @@ fn origin_of(url: &str) -> String {
     url.to_string()
 }
 
-fn resolve_url(base: &str, href: &str) -> Option<String> {
+pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     let h = href.trim();
     if h.is_empty() {
         return None;
