@@ -1,0 +1,29 @@
+[package]
+name = "liquid-browser"
+version = "0.2.0"
+description = "Liquid — a low-RAM browser: Rust engine, React/Tailwind shell, custom search"
+authors = ["Sayrx"]
+edition = "2021"
+
+[lib]
+name = "liquid_browser"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["gzip"] }
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+encoding_rs = "0.8"
+fontdue = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
