@@ -47,8 +47,15 @@ struct PageData {
 
 /// Fetch + parse + lay out a page with the Rust engine (no Chromium, no JS).
 /// Returns flat draw commands the React UI renders as positioned elements.
+/// Runs off the UI thread so a slow site can never freeze the window.
 #[tauri::command]
-fn navigate(url: String, width: f64, zoom: f64) -> Result<PageData, String> {
+async fn navigate(url: String, width: f64, zoom: f64) -> Result<PageData, String> {
+    tauri::async_runtime::spawn_blocking(move || navigate_sync(url, width, zoom))
+        .await
+        .map_err(|e| format!("navigate task failed: {}", e))?
+}
+
+fn navigate_sync(url: String, width: f64, zoom: f64) -> Result<PageData, String> {
     let url = normalize_url(&url);
     if url == "about:blank" {
         return Ok(PageData {
@@ -138,12 +145,33 @@ fn navigate(url: String, width: f64, zoom: f64) -> Result<PageData, String> {
 }
 
 /// Custom Liquid Search: live multi-index aggregation + local history boost.
+/// Google is queried through its official API when a key/CX is configured.
 #[tauri::command]
-fn search(query: String, local: Vec<search::LocalItem>) -> Result<search::SearchResponse, String> {
+async fn search(
+    query: String,
+    local: Vec<search::LocalItem>,
+    google_key: Option<String>,
+    google_cx: Option<String>,
+) -> Result<search::SearchResponse, String> {
     if query.trim().is_empty() {
         return Err("Empty query".to_string());
     }
-    Ok(search::search(&query, local))
+    tauri::async_runtime::spawn_blocking(move || {
+        search::search(&query, local, google_key.as_deref(), google_cx.as_deref())
+    })
+    .await
+    .map_err(|e| format!("search task failed: {}", e))
+}
+
+/// Image results for the Images tab (Openverse + Wikimedia Commons).
+#[tauri::command]
+async fn search_images(query: String) -> Result<search::ImageResponse, String> {
+    if query.trim().is_empty() {
+        return Err("Empty query".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || search::search_images(&query))
+        .await
+        .map_err(|e| format!("image search task failed: {}", e))
 }
 
 /// Live working-set size in MB, shown in the status bar.
@@ -155,7 +183,7 @@ fn get_ram() -> f64 {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![navigate, search, get_ram])
+        .invoke_handler(tauri::generate_handler![navigate, search, search_images, get_ram])
         .run(tauri::generate_context!())
         .expect("error while running Liquid");
 }

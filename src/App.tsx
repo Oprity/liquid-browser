@@ -13,8 +13,10 @@ import {
   History,
   Copy,
   Home,
+  Image as ImageIcon,
   Lock,
   Minus,
+  Settings,
   Square,
   Plus,
   RotateCw,
@@ -60,6 +62,21 @@ interface SearchResponse {
   query: string;
   tookMs: number;
   results: SearchResult[];
+  sourcesOk: string[];
+}
+
+interface ImageResult {
+  title: string;
+  image: string;
+  thumbnail: string;
+  sourceUrl: string;
+  source: string;
+}
+
+interface ImageResponse {
+  query: string;
+  tookMs: number;
+  images: ImageResult[];
   sourcesOk: string[];
 }
 
@@ -240,6 +257,33 @@ function PageView({
   page: PageData;
   onNavigate: (url: string) => void;
 }) {
+  const hasReadableText = page.cmds.some(
+    (c) => c.type === "text" && c.text.trim().length > 0,
+  );
+  if (!hasReadableText) {
+    return (
+      <div className="animate-fade flex min-h-full items-center justify-center bg-white px-6 py-24 text-zinc-700">
+        <div className="max-w-md text-center">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100">
+            <AlertTriangle className="h-6 w-6 text-amber-600" />
+          </div>
+          <h2 className="text-lg font-semibold text-zinc-900">
+            This page has no readable content
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-zinc-600">
+            The address loaded, but the site sent an empty shell — most likely it
+            needs JavaScript to build the page, and Liquid doesn't run JavaScript.
+          </p>
+          <p className="mt-3 truncate rounded-lg bg-zinc-100 px-3 py-2 font-mono text-xs text-zinc-500">
+            {page.finalUrl}
+          </p>
+          <p className="mt-3 text-xs text-zinc-500">
+            Try another result, or a plain-HTML version of the site.
+          </p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className="animate-fade relative w-full bg-white"
@@ -409,11 +453,19 @@ function SearchResultsView({
   resp,
   loading,
   onOpen,
+  images,
+  imagesLoading,
+  onLoadImages,
 }: {
   resp: SearchResponse | null;
   loading: boolean;
   onOpen: (url: string) => void;
+  images: ImageResponse | null;
+  imagesLoading: boolean;
+  onLoadImages: () => void;
 }) {
+  const [mode, setMode] = useState<"web" | "images">("web");
+
   if (loading && !resp) {
     return (
       <div className="min-h-full bg-zinc-950 px-6 py-10 text-zinc-100">
@@ -440,11 +492,95 @@ function SearchResultsView({
             {resp.results.length} results in {(resp.tookMs / 1000).toFixed(2)}s
             {resp.sourcesOk.length > 0 && <> · via {resp.sourcesOk.join(" + ")}</>}
           </span>
+          {!resp.sourcesOk.includes("Google") && (
+            <span className="rounded-full bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300/90 ring-1 ring-amber-400/20">
+              Google needs an API key (gear icon)
+            </span>
+          )}
         </div>
         <h1 className="mt-3 break-words text-2xl font-semibold tracking-tight">
           {resp.query}
         </h1>
 
+        <div className="mt-5 flex items-center gap-1 border-b border-white/[0.08]">
+          {(
+            [
+              ["web", "Web", Globe],
+              ["images", "Images", ImageIcon],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              onClick={() => {
+                setMode(id);
+                if (id === "images") onLoadImages();
+              }}
+              className={`-mb-px flex items-center gap-1.5 border-b-2 px-4 py-2 text-sm font-medium transition ${
+                mode === id
+                  ? "border-cyan-400 text-cyan-300"
+                  : "border-transparent text-zinc-500 hover:text-zinc-200"
+              }`}
+            >
+              <Icon className="h-4 w-4" /> {label}
+            </button>
+          ))}
+        </div>
+
+        {mode === "images" ? (
+          <div className="mt-6">
+            {imagesLoading && !images ? (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <div key={i} className="aspect-[4/3] animate-pulse rounded-xl bg-white/[0.06]" />
+                ))}
+              </div>
+            ) : images && images.images.length > 0 ? (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                  {images.images.map((img, i) => (
+                    <button
+                      key={`${img.image}-${i}`}
+                      onClick={() => onOpen(img.sourceUrl || img.image)}
+                      title={`${img.title}\n${img.source}`}
+                      className="group overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.03] text-left transition hover:border-cyan-400/40"
+                    >
+                      <div className="aspect-[4/3] overflow-hidden bg-zinc-900">
+                        <img
+                          src={img.thumbnail}
+                          alt={img.title}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const el = e.currentTarget;
+                            if (el.src !== img.image) el.src = img.image;
+                          }}
+                          className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                        />
+                      </div>
+                      <div className="p-2.5">
+                        <div className="truncate text-xs font-medium text-zinc-200">
+                          {img.title || "Untitled"}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-zinc-500">
+                          {img.source}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-6 text-center text-xs text-zinc-600">
+                  {images.images.length} images in {(images.tookMs / 1000).toFixed(2)}s
+                  {images.sourcesOk.length > 0 && <> · via {images.sourcesOk.join(" + ")}</>}
+                </p>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-6 text-center">
+                <p className="font-medium">No images found</p>
+                <p className="mt-1 text-sm text-zinc-500">Try different keywords.</p>
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="mt-6 space-y-1.5">
           {resp.results.map((r, i) => (
             <div
@@ -482,6 +618,7 @@ function SearchResultsView({
             </div>
           )}
         </div>
+        )}
 
         <p className="mt-8 text-center text-xs text-zinc-600">
           Ranked by Liquid&apos;s own scoring across live indexes and your on-device
@@ -516,6 +653,16 @@ export default function App() {
   const [zoom, setZoom] = useState<number>(() => loadLS("liquid-zoom", 1));
   const [ram, setRam] = useState<number | null>(null);
   const [isMax, setIsMax] = useState(false);
+
+  const [googleKey, setGoogleKey] = useState<string>(() => loadLS("liquid-google-key", ""));
+  const [googleCx, setGoogleCx] = useState<string>(() => loadLS("liquid-google-cx", ""));
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [cxDraft, setCxDraft] = useState("");
+
+  const [imageCache, setImageCache] = useState<
+    Record<string, { data: ImageResponse | null; loading: boolean }>
+  >({});
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const [viewportW, setViewportW] = useState(1200);
@@ -582,7 +729,12 @@ export default function App() {
           title: h.title,
           url: h.url,
         }));
-        const resp = await invoke<SearchResponse>("search", { query, local });
+        const resp = await invoke<SearchResponse>("search", {
+          query,
+          local,
+          googleKey: googleKey || null,
+          googleCx: googleCx || null,
+        });
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tabId ? { ...t, results: resp, loading: false, error: null } : t,
@@ -592,7 +744,26 @@ export default function App() {
         patchTab(tabId, { loading: false, error: String(e) });
       }
     },
-    [patchTab],
+    [patchTab, googleKey, googleCx],
+  );
+
+  const loadImages = useCallback(
+    async (query: string) => {
+      let already = false;
+      setImageCache((prev) => {
+        already = Boolean(prev[query]);
+        if (already) return prev;
+        return { ...prev, [query]: { data: null, loading: true } };
+      });
+      if (already) return;
+      try {
+        const data = await invoke<ImageResponse>("search_images", { query });
+        setImageCache((prev) => ({ ...prev, [query]: { data, loading: false } }));
+      } catch {
+        setImageCache((prev) => ({ ...prev, [query]: { data: null, loading: false } }));
+      }
+    },
+    [],
   );
 
   const loadEntry = useCallback(
@@ -1177,6 +1348,18 @@ export default function App() {
           />
         </button>
 
+        <button
+          onClick={() => {
+            setKeyDraft(googleKey);
+            setCxDraft(googleCx);
+            setSettingsOpen(true);
+          }}
+          title="Search settings (Google API key)"
+          className="rounded-full p-2 transition hover:bg-white/10"
+        >
+          <Settings className="h-4.5 w-4.5 text-zinc-300" />
+        </button>
+
         {activeTab.loading && (
           <div className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden">
             <div className="loading-bar h-full w-2/5 rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400" />
@@ -1232,6 +1415,19 @@ export default function App() {
                   resp={activeTab.results}
                   loading={activeTab.loading}
                   onOpen={(u) => goUrl(activeTab.id, u)}
+                  images={
+                    activeTab.results
+                      ? imageCache[activeTab.results.query]?.data ?? null
+                      : null
+                  }
+                  imagesLoading={
+                    activeTab.results
+                      ? imageCache[activeTab.results.query]?.loading ?? false
+                      : false
+                  }
+                  onLoadImages={() =>
+                    activeTab.results && void loadImages(activeTab.results.query)
+                  }
                 />
               )
             ) : activeTab.error && !activeTab.loading ? (
@@ -1395,6 +1591,90 @@ export default function App() {
           {ram !== null ? `${ram.toFixed(1)} MB RAM` : "— MB RAM"}
         </span>
       </footer>
+
+      {/* settings */}
+      {settingsOpen && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-6 backdrop-blur-sm"
+          onMouseDown={() => setSettingsOpen(false)}
+        >
+          <div
+            className="animate-fade w-full max-w-md rounded-3xl border border-white/10 bg-zinc-900 p-6 shadow-2xl"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-500">
+                <Search className="h-4.5 w-4.5 text-white" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold">Google search</h2>
+                <p className="text-xs text-zinc-500">
+                  Optional: use Google&apos;s official results in Liquid Search
+                </p>
+              </div>
+              <button
+                onClick={() => setSettingsOpen(false)}
+                className="ml-auto rounded-full p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-4 text-xs leading-relaxed text-zinc-400">
+              Google blocks automated scraping, so the reliable route is the
+              official Custom Search API. Create a key in the Google Cloud console
+              (enable <span className="text-zinc-200">Custom Search API</span>) and a
+              search-engine ID at{" "}
+              <span className="text-zinc-200">programmablesearchengine.google.com</span>.
+              Without these, Liquid Search uses DuckDuckGo.
+            </p>
+
+            <label className="mt-4 block text-xs font-medium text-zinc-400">
+              API key
+              <input
+                value={keyDraft}
+                onChange={(e) => setKeyDraft(e.target.value)}
+                placeholder="AIza…"
+                spellCheck={false}
+                className="mt-1.5 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 font-mono text-xs text-zinc-200 outline-none transition focus:border-cyan-400/60 focus:ring-4 focus:ring-cyan-400/10"
+              />
+            </label>
+            <label className="mt-3 block text-xs font-medium text-zinc-400">
+              Search engine ID (CX)
+              <input
+                value={cxDraft}
+                onChange={(e) => setCxDraft(e.target.value)}
+                placeholder="e.g. 0123456789abcdef0"
+                spellCheck={false}
+                className="mt-1.5 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 font-mono text-xs text-zinc-200 outline-none transition focus:border-cyan-400/60 focus:ring-4 focus:ring-cyan-400/10"
+              />
+            </label>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setSettingsOpen(false)}
+                className="rounded-full border border-white/15 px-4 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const k = keyDraft.trim();
+                  const c = cxDraft.trim();
+                  setGoogleKey(k);
+                  setGoogleCx(c);
+                  saveLS("liquid-google-key", k);
+                  saveLS("liquid-google-cx", c);
+                  setSettingsOpen(false);
+                }}
+                className="rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-1.5 text-xs font-medium text-white transition hover:brightness-110"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

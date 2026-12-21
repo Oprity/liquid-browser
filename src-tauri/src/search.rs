@@ -98,7 +98,7 @@ fn percent_decode(s: &str) -> String {
 
 fn get_html(url: &str) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(10))
         .redirects(5)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
         .build();
@@ -210,11 +210,21 @@ fn ancestor_div_text(node: &Handle, title: &str) -> String {
     String::new()
 }
 
-fn google_results(query: &str) -> Result<Vec<Raw>, String> {
-    // Preferred: the official Custom Search JSON API (set LIQUID_GOOGLE_KEY
-    // and LIQUID_GOOGLE_CX). It returns real Google results, no scraping.
-    let key = std::env::var("LIQUID_GOOGLE_KEY").ok();
-    let cx = std::env::var("LIQUID_GOOGLE_CX").ok();
+fn google_results(
+    query: &str,
+    ui_key: Option<&str>,
+    ui_cx: Option<&str>,
+) -> Result<Vec<Raw>, String> {
+    // Preferred: the official Custom Search JSON API. Keys come from the
+    // app's settings, or from LIQUID_GOOGLE_KEY / LIQUID_GOOGLE_CX.
+    let key = ui_key
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LIQUID_GOOGLE_KEY").ok());
+    let cx = ui_cx
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LIQUID_GOOGLE_CX").ok());
     if let (Some(key), Some(cx)) = (key, cx) {
         let url = format!(
             "https://www.googleapis.com/customsearch/v1?key={}&cx={}&q={}&num=10",
@@ -389,7 +399,12 @@ fn canonical(url: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
-pub fn search(query: &str, local: Vec<LocalItem>) -> SearchResponse {
+pub fn search(
+    query: &str,
+    local: Vec<LocalItem>,
+    google_key: Option<&str>,
+    google_cx: Option<&str>,
+) -> SearchResponse {
     let started = Instant::now();
     let mut by_key: HashMap<String, SearchResult> = HashMap::new();
     let mut first_seen: HashMap<String, usize> = HashMap::new();
@@ -432,36 +447,35 @@ pub fn search(query: &str, local: Vec<LocalItem>) -> SearchResponse {
         }
     };
 
-    if let Ok(list) = google_results(query) {
-        if !list.is_empty() {
-            sources_ok.push("Google".to_string());
-        }
-        for (i, (title, url, snippet)) in list.into_iter().enumerate() {
-            add(title, url, snippet, "Google", 1.0 / (i as f32 + 1.0), &mut by_key, &mut first_seen, &mut seq);
-        }
-    }
+    // Query every index at once: total latency is the slowest source,
+    // not the sum of them all.
+    let (google_list, ddg_list, bing_list) = std::thread::scope(|s| {
+        let g = s.spawn(|| google_results(query, google_key, google_cx).unwrap_or_default());
+        let d = s.spawn(|| {
+            let mut list = ddg_results(query).unwrap_or_default();
+            if list.is_empty() {
+                list = ddg_lite_results(query).unwrap_or_default();
+            }
+            list
+        });
+        let b = s.spawn(|| bing_results(query).unwrap_or_default());
+        (
+            g.join().unwrap_or_default(),
+            d.join().unwrap_or_default(),
+            b.join().unwrap_or_default(),
+        )
+    });
 
-    let mut ddg_list = ddg_results(query).unwrap_or_default();
-    if ddg_list.is_empty() {
-        if let Ok(list) = ddg_lite_results(query) {
-            ddg_list = list;
-        }
-    }
-    {
-        let list = ddg_list;
+    for (name, list, weight) in [
+        ("Google", google_list, 1.0f32),
+        ("DuckDuckGo", ddg_list, 0.95),
+        ("Bing", bing_list, 0.8),
+    ] {
         if !list.is_empty() {
-            sources_ok.push("DuckDuckGo".to_string());
+            sources_ok.push(name.to_string());
         }
         for (i, (title, url, snippet)) in list.into_iter().enumerate() {
-            add(title, url, snippet, "DuckDuckGo", 1.0 / (i as f32 + 1.0), &mut by_key, &mut first_seen, &mut seq);
-        }
-    }
-    if let Ok(list) = bing_results(query) {
-        if !list.is_empty() {
-            sources_ok.push("Bing".to_string());
-        }
-        for (i, (title, url, snippet)) in list.into_iter().enumerate() {
-            add(title, url, snippet, "Bing", 0.85 / (i as f32 + 1.0), &mut by_key, &mut first_seen, &mut seq);
+            add(title, url, snippet, name, weight / (i as f32 + 1.0), &mut by_key, &mut first_seen, &mut seq);
         }
     }
 
@@ -511,13 +525,149 @@ pub fn search(query: &str, local: Vec<LocalItem>) -> SearchResponse {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Image search
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImageResult {
+    pub title: String,
+    pub image: String,
+    pub thumbnail: String,
+    pub source_url: String,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageResponse {
+    pub query: String,
+    pub took_ms: u64,
+    pub images: Vec<ImageResult>,
+    pub sources_ok: Vec<String>,
+}
+
+fn jstr(v: &serde_json::Value, key: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+fn openverse_images(query: &str) -> Result<Vec<ImageResult>, String> {
+    let url = format!(
+        "https://api.openverse.org/v1/images/?q={}&page_size=40",
+        percent_encode(query)
+    );
+    // The anonymous tier intermittently answers 401; one retry usually wins.
+    let body = get_html(&url).or_else(|_| get_html(&url))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Openverse JSON: {}", e))?;
+    let mut out = Vec::new();
+    if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
+        for r in results {
+            let image = jstr(r, "url");
+            if !image.starts_with("http") {
+                continue;
+            }
+            let thumbnail = {
+                let t = jstr(r, "thumbnail");
+                if t.starts_with("http") { t } else { image.clone() }
+            };
+            out.push(ImageResult {
+                title: jstr(r, "title"),
+                image,
+                thumbnail,
+                source_url: jstr(r, "foreign_landing_url"),
+                source: {
+                    let s = jstr(r, "source");
+                    if s.is_empty() { "Openverse".to_string() } else { s }
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn wikimedia_images(query: &str) -> Result<Vec<ImageResult>, String> {
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch={}&gsrnamespace=6&gsrlimit=40&prop=imageinfo&iiprop=url&iiurlwidth=400&format=json",
+        percent_encode(query)
+    );
+    let body = get_html(&url)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Wikimedia JSON: {}", e))?;
+    let mut out = Vec::new();
+    if let Some(pages) = v.get("query").and_then(|q| q.get("pages")).and_then(|p| p.as_object()) {
+        for page in pages.values() {
+            let title = jstr(page, "title").trim_start_matches("File:").to_string();
+            let Some(info) = page.get("imageinfo").and_then(|i| i.as_array()).and_then(|i| i.first()) else {
+                continue;
+            };
+            let image = jstr(info, "url");
+            if !image.starts_with("http") {
+                continue;
+            }
+            // <img> can't show SVG/PDF reliably; keep raster formats only.
+            let path = image.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            if path.ends_with(".svg") || path.ends_with(".pdf") || path.ends_with(".tif") || path.ends_with(".tiff") {
+                continue;
+            }
+            let thumbnail = {
+                let t = jstr(info, "thumburl");
+                if t.starts_with("http") { t } else { image.clone() }
+            };
+            out.push(ImageResult {
+                title,
+                image,
+                thumbnail,
+                source_url: jstr(info, "descriptionurl"),
+                source: "Wikimedia Commons".to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn search_images(query: &str) -> ImageResponse {
+    let started = Instant::now();
+    let mut images: Vec<ImageResult> = Vec::new();
+    let mut sources_ok: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Query both providers at once; Openverse ranks first when it answers.
+    let (openverse, wikimedia) = std::thread::scope(|s| {
+        let o = s.spawn(|| openverse_images(query).unwrap_or_default());
+        let w = s.spawn(|| wikimedia_images(query).unwrap_or_default());
+        (o.join().unwrap_or_default(), w.join().unwrap_or_default())
+    });
+
+    for (name, list) in [
+        ("Openverse", openverse),
+        ("Wikimedia Commons", wikimedia),
+    ] {
+        if !list.is_empty() {
+            sources_ok.push(name.to_string());
+        }
+        for img in list {
+            if seen.insert(img.image.clone()) {
+                images.push(img);
+            }
+        }
+    }
+    images.truncate(48);
+    ImageResponse {
+        query: query.to_string(),
+        took_ms: started.elapsed().as_millis() as u64,
+        images,
+        sources_ok,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn live_search_returns_ranked_results() {
-        let resp = search("rust programming language", Vec::new());
+        let resp = search("rust programming language", Vec::new(), None, None);
         eprintln!(
             "sources={:?} results={} took={}ms",
             resp.sources_ok,
@@ -536,17 +686,32 @@ mod tests {
             title: "My Rust notes".to_string(),
             url: "https://notes.example.com/rust".to_string(),
         }];
-        let resp = search("rust", local);
+        let resp = search("rust", local, None, None);
         let first = resp.results.first().expect("at least the local hit");
         assert_eq!(first.source, "History");
         assert_eq!(first.url, "https://notes.example.com/rust");
     }
 
     #[test]
+    fn live_image_search_returns_images() {
+        let resp = search_images("rust programming");
+        eprintln!(
+            "image sources={:?} images={} took={}ms",
+            resp.sources_ok,
+            resp.images.len(),
+            resp.took_ms
+        );
+        for img in resp.images.iter().take(3) {
+            eprintln!("  [{}] {} <{}>", img.source, img.title, img.thumbnail);
+        }
+        assert!(!resp.images.is_empty(), "image search returned nothing");
+    }
+
+    #[test]
     fn google_source_never_panics_when_blocked() {
         // Without API keys Google usually blocks automated clients; the
         // source must degrade to an empty list, never crash the search.
-        let got = google_results("rust programming language");
+        let got = google_results("rust programming language", None, None);
         eprintln!("google results: {:?}", got.as_ref().map(|v| v.len()));
     }
 
